@@ -9,7 +9,7 @@
     <packaging>pom</packaging>
 
     <modules>
-        <module>document-service</module>
+        <module>ticket-service</module>
         <module>storage-service</module>
     </modules>
 

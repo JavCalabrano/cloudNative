@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, SUMATIVA-2 ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:        # permite ejecutarlo manualmente desde la pestaña Actions
@@ -32,6 +32,6 @@ jobs:
         with:
           name: surefire-reports
           path: |
-            document-service/target/surefire-reports/
+            ticket-service/target/surefire-reports/
             storage-service/target/surefire-reports/
           if-no-files-found: ignore
