@@ -1,11 +1,10 @@
-version: '3.8'
-
 services:
   storage-service:
     image: ${DOCKERHUB_USERNAME}/storage-service:latest
     container_name: storage-service
-    ports:
-      - "8081:8081"
+    # Sin "ports": storage-service es interno, solo lo alcanza ticket-service por la red de Docker
+    expose:
+      - "8081"
     volumes:
       - /mnt/efs:/mnt/efs
     environment:
@@ -14,14 +13,24 @@ services:
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN}
       AWS_REGION: ${AWS_REGION}
       S3_BUCKET_NAME: ${S3_BUCKET_NAME}
+      AZURE_ISSUER: ${AZURE_ISSUER}
+      AZURE_JWK_SET_URI: ${AZURE_JWK_SET_URI}
+      AZURE_AUDIENCE: ${AZURE_AUDIENCE}
+      AZURE_ROLE_CLAIM: ${AZURE_ROLE_CLAIM:-extension_Role}
     user: root
+    restart: unless-stopped
 
-  document-service:
-    image: ${DOCKERHUB_USERNAME}/document-service:latest
-    container_name: document-service
+  ticket-service:
+    image: ${DOCKERHUB_USERNAME}/ticket-service:latest
+    container_name: ticket-service
     ports:
       - "8080:8080"
     environment:
       STORAGE_SERVICE_URL: http://storage-service:8081
+      AZURE_ISSUER: ${AZURE_ISSUER}
+      AZURE_JWK_SET_URI: ${AZURE_JWK_SET_URI}
+      AZURE_AUDIENCE: ${AZURE_AUDIENCE}
+      AZURE_ROLE_CLAIM: ${AZURE_ROLE_CLAIM:-extension_Role}
     depends_on:
       - storage-service
+    restart: unless-stopped

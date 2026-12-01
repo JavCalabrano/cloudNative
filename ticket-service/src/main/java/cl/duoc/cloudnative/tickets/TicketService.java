@@ -1,0 +1,212 @@
+package cl.duoc.cloudnative.tickets;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.*;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.server.ResponseStatusException;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import cl.duoc.cloudnative.tickets.model.*;
+import cl.duoc.cloudnative.tickets.security.CurrentUser;
+
+@Service
+public class TicketService {
+
+    private static final String META_PREFIX = "tickets/meta/";
+
+    private final StorageClient storage;
+    private final PdfGenerator pdf;
+    private final ObjectMapper json;
+
+    public TicketService(StorageClient storage, PdfGenerator pdf, ObjectMapper json) {
+        this.storage = storage;
+        this.pdf = pdf;
+        this.json = json;
+    }
+
+    // ---------- Generar ----------
+
+    public Ticket create(CreateTicketRequest r) {
+        CurrentUser user = CurrentUser.get();
+        String userId = user.admin() && r.userId() != null ? r.userId() : user.id();
+        if (userId == null || !userId.matches("[A-Za-z0-9_-]{1,64}")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "userId inválido");
+        }
+        String id = UUID.randomUUID().toString();
+        Instant now = Instant.now();
+        Ticket t = new Ticket(id, r.eventId(), r.eventName(), r.eventDate(), userId, r.buyerName(),
+                r.buyerEmail(), r.seat(), r.price(), r.status() != null ? r.status() : TicketStatus.RESERVADO,
+                "tickets/pdf/" + r.eventId() + "/" + userId + "/" + id + ".pdf", false, now, now);
+        // El PDF queda en EFS hasta que se suba a S3 con POST /api/tickets/{id}/upload
+        storage.put(t.pdfKey(), pdf.generate(t), MediaType.APPLICATION_PDF, "local");
+        saveMeta(t);
+        return t;
+    }
+
+    // ---------- Subir a S3 ----------
+
+    public Map<String, Object> upload(String id) {
+        Ticket t = findAllowed(id);
+        Map<String, Object> result = new LinkedHashMap<>(storage.uploadToS3(t.pdfKey()));
+        Ticket updated = t.withUploaded(true);
+        saveMeta(updated);
+        result.put("ticket", updated);
+        return result;
+    }
+
+    // ---------- Consultar / descargar ----------
+
+    public Ticket get(String id) {
+        return findAllowed(id);
+    }
+
+    public List<Ticket> list(String userId, String eventId) {
+        CurrentUser user = CurrentUser.get();
+        String effectiveUser = user.admin() ? userId : user.id();
+        Predicate<Ticket> filter = t -> (effectiveUser == null || t.userId().equals(effectiveUser))
+                && (eventId == null || t.eventId().equals(eventId));
+        return all().stream().filter(filter)
+                .sorted(Comparator.comparing(Ticket::createdAt))
+                .toList();
+    }
+
+    public byte[] downloadPdf(String id) {
+        return storage.get(findAllowed(id).pdfKey());
+    }
+
+    /** ZIP con todos los PDF de un usuario o de un evento. */
+    public byte[] downloadZip(String userId, String eventId) {
+        if (userId == null && eventId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Indica userId o eventId");
+        }
+        List<Ticket> tickets = list(userId, eventId);
+        if (tickets.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No hay tickets para ese filtro");
+        }
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream(); ZipOutputStream zip = new ZipOutputStream(out)) {
+            for (Ticket t : tickets) {
+                zip.putNextEntry(new ZipEntry(t.eventId() + "/ticket-" + t.id() + ".pdf"));
+                zip.write(storage.get(t.pdfKey()));
+                zip.closeEntry();
+            }
+            zip.finish();
+            return out.toByteArray();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    // ---------- Modificar / eliminar ----------
+
+    public Ticket update(String id, UpdateTicketRequest r) {
+        Ticket updated = find(id).apply(r);
+        // Regeneramos el PDF con los datos nuevos (y lo re-subimos a S3 si ya estaba allá)
+        storage.put(updated.pdfKey(), pdf.generate(updated), MediaType.APPLICATION_PDF,
+                updated.uploadedToS3() ? "s3" : "local");
+        saveMeta(updated);
+        return updated;
+    }
+
+    public void delete(String id) {
+        Ticket t = find(id);
+        storage.delete(t.pdfKey());
+        storage.delete(metaKey(id));
+    }
+
+    // ---------- Estadísticas ----------
+
+    public List<EventStats> stats() {
+        return all().stream()
+                .collect(Collectors.groupingBy(Ticket::eventId, TreeMap::new, Collectors.toList()))
+                .values().stream().map(TicketService::toStats).toList();
+    }
+
+    public EventStats stats(String eventId) {
+        List<Ticket> tickets = all().stream().filter(t -> t.eventId().equals(eventId)).toList();
+        if (tickets.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Evento sin tickets: " + eventId);
+        }
+        return toStats(tickets);
+    }
+
+    private static EventStats toStats(List<Ticket> tickets) {
+        Ticket last = tickets.stream().max(Comparator.comparing(Ticket::updatedAt)).orElseThrow();
+        long vendidos = count(tickets, TicketStatus.VENDIDO);
+        long reservados = count(tickets, TicketStatus.RESERVADO);
+        long cancelados = count(tickets, TicketStatus.CANCELADO);
+        return new EventStats(last.eventId(), last.eventName(), tickets.size(), vendidos, reservados, cancelados,
+                sum(tickets, TicketStatus.VENDIDO), sum(tickets, TicketStatus.RESERVADO));
+    }
+
+    private static long count(List<Ticket> tickets, TicketStatus s) {
+        return tickets.stream().filter(t -> t.status() == s).count();
+    }
+
+    private static BigDecimal sum(List<Ticket> tickets, TicketStatus s) {
+        return tickets.stream().filter(t -> t.status() == s).map(Ticket::price).reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    // ---------- Persistencia (JSON en S3 vía storage-service) ----------
+
+    private List<Ticket> all() {
+        return storage.listKeys(META_PREFIX).stream()
+                .filter(k -> k.endsWith(".json"))
+                .map(k -> read(storage.get(k)))
+                .toList();
+    }
+
+    private Ticket find(String id) {
+        if (!id.matches("[a-f0-9-]{36}")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Id de ticket inválido");
+        }
+        try {
+            return read(storage.get(metaKey(id)));
+        } catch (HttpClientErrorException.NotFound e) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Ticket no encontrado: " + id);
+        }
+    }
+
+    /** Un CLIENTE solo puede ver/subir sus propios tickets; un ADMIN, todos. */
+    private Ticket findAllowed(String id) {
+        Ticket t = find(id);
+        CurrentUser user = CurrentUser.get();
+        if (!user.admin() && !t.userId().equals(user.id())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "El ticket no te pertenece");
+        }
+        return t;
+    }
+
+    private void saveMeta(Ticket t) {
+        try {
+            storage.put(metaKey(t.id()), json.writeValueAsBytes(t), MediaType.APPLICATION_JSON, "s3");
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private Ticket read(byte[] data) {
+        try {
+            return json.readValue(data, Ticket.class);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static String metaKey(String id) {
+        return META_PREFIX + id + ".json";
+    }
+}

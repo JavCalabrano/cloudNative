@@ -1,163 +1,153 @@
 package cl.duoc.cloudnative.storage;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.file.*;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
-import java.util.stream.Collectors;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
+
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
+/**
+ * Almacenamiento en dos capas:
+ *  - EFS (/mnt/efs): copia local persistente, donde queda el ticket recién generado.
+ *  - S3: almacenamiento definitivo en la nube.
+ * Las keys tienen la forma tickets/meta/{id}.json o tickets/pdf/{evento}/{usuario}/{id}.pdf
+ */
 @Service
 public class StorageService {
+
+    private static final Logger log = LoggerFactory.getLogger(StorageService.class);
+    private static final String KEY_REGEX = "tickets/(meta|pdf)/[A-Za-z0-9_/-]+\\.(json|pdf)";
+    private static final String PREFIX_REGEX = "tickets/[A-Za-z0-9_/-]*";
 
     private final S3Client s3;
     private final String bucket;
     private final Path efsRoot;
 
     public StorageService(S3Client s3,
-                          @Value("${S3_BUCKET_NAME:mi-bucket-documentos}") String bucket,
-                          @Value("${STORAGE_EFS_PATH:/mnt/efs}") String efsPath) {
+                          @Value("${storage.s3.bucket}") String bucket,
+                          @Value("${storage.efs.path}") String efsPath) {
         this.s3 = s3;
         this.bucket = bucket;
         this.efsRoot = Path.of(efsPath).toAbsolutePath().normalize();
     }
 
-    public Map<String, String> store(MultipartFile file, String clientId, LocalDate date) throws IOException {
-        checkId(clientId);
-        if (file.isEmpty() || file.getSize() > 10 * 1024 * 1024) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "PDF vacío o demasiado grande");
+    /** Guarda en EFS y, si toS3 es true, también en S3. */
+    public Map<String, Object> put(String key, byte[] data, boolean toS3) throws IOException {
+        checkKey(key);
+        if (data.length == 0 || data.length > 10 * 1024 * 1024) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Archivo vacío o mayor a 10 MB");
         }
-        byte[] header = file.getInputStream().readNBytes(5);
-        if (!Arrays.equals(header, new byte[]{'%', 'P', 'D', 'F', '-'})) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Se requiere PDF");
+        if (key.endsWith(".pdf") && !isPdf(data)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El archivo no es un PDF");
         }
-
-        // Limpiamos el nombre del cliente por si tiene espacios o tildes
-        String clienteLimpio = clientId.replaceAll("[^a-zA-Z0-9]", "_");
-        // Generamos un nombre elegante: Factura_cli-001_2026-11-09_a1b2c3d4.pdf
-        String uuidCorto = UUID.randomUUID().toString().substring(0, 8);
-        String name = "Factura_" + clienteLimpio + "_" + date.toString() + "_" + uuidCorto + ".pdf";
-        String yyyy = String.valueOf(date.getYear());
-        String mm = String.format("%02d", date.getMonthValue());
-        String dd = String.format("%02d", date.getDayOfMonth());
-
-        // Ruta en EFS: {efsRoot}/{clientId}/{yyyy}/{MM}/{dd}/{filename}
-        Path efsDir = efsRoot.resolve(clientId).resolve(yyyy).resolve(mm).resolve(dd);
-        Files.createDirectories(efsDir);
-        Path efsFile = efsDir.resolve(name);
-
-        // Key en S3: clientes/{clientId}/{yyyy}/{MM}/{dd}/{filename}
-        String s3Key = "clientes/" + clientId + "/" + yyyy + "/" + mm + "/" + dd + "/" + name;
-
-        try (InputStream in = file.getInputStream()) {
-            // 1) Escribir en EFS (persistente)
-            Files.copy(in, efsFile, StandardCopyOption.REPLACE_EXISTING);
-
-            // Agrega esto justo antes del s3.putObject
-            System.out.println("📄 [EFS] Guardando archivo en: " + efsFile.toString());
-            System.out.println("☁️ [S3] Subiendo archivo a la nube con la key: " + s3Key);
-
-            // 2) Almacena S3 desde EFS
-            s3.putObject(
-                    PutObjectRequest.builder()
-                            .bucket(bucket)
-                            .key(s3Key)
-                            .contentType("application/pdf")
-                            .build(),
-                    RequestBody.fromFile(efsFile)
-            );
-        } catch (IOException e) {
-            Files.deleteIfExists(efsFile);
-            throw e;
-        } catch (RuntimeException e) {
-            Files.deleteIfExists(efsFile);
-            throw e;
+        Path file = efsPath(key);
+        Files.createDirectories(file.getParent());
+        Files.write(file, data);
+        log.info("[EFS] Guardado {}", file);
+        if (toS3) {
+            putS3(key, data);
         }
-
-        return Map.of(
-                "clientId", clientId,
-                "date", date.toString(),
-                "filename", name,
-                "s3Key", s3Key,
-                "efsPath", efsFile.toString(),
-                "storage", "S3+EFS"
-        );
+        return result(key, toS3);
     }
 
-    public byte[] load(String clientId, LocalDate date, String filename) throws IOException {
-        checkId(clientId);
-        if (!filename.matches("Factura_[a-zA-Z0-9_]+_\\d{4}-\\d{2}-\\d{2}_[a-f0-9]{8}\\.pdf")) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Nombre inválido");
+    /** Sube a S3 un archivo que ya existe en EFS. */
+    public Map<String, Object> upload(String key) throws IOException {
+        checkKey(key);
+        Path file = efsPath(key);
+        if (!Files.exists(file)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No existe en EFS: " + key);
         }
+        putS3(key, Files.readAllBytes(file));
+        return result(key, true);
+    }
 
-        String yyyy = String.valueOf(date.getYear());
-        String mm = String.format("%02d", date.getMonthValue());
-        String dd = String.format("%02d", date.getDayOfMonth());
-
-        Path efsFile = efsRoot.resolve(clientId).resolve(yyyy).resolve(mm).resolve(dd).resolve(filename);
-        if (Files.exists(efsFile)) {
-            return Files.readAllBytes(efsFile);
-        }
-
-        // Fallback: S3
-        String s3Key = "clientes/" + clientId + "/" + yyyy + "/" + mm + "/" + dd + "/" + filename;
+    /** Lee desde EFS; si no está, desde S3 (y rehidrata EFS). */
+    public byte[] get(String key) {
+        checkKey(key);
+        Path file = efsPath(key);
         try {
-            byte[] data = s3.getObjectAsBytes(
-                    GetObjectRequest.builder().bucket(bucket).key(s3Key).build()
-            ).asByteArray();
-
-            // Rehidratar EFS (best-effort)
+            if (Files.exists(file)) {
+                return Files.readAllBytes(file);
+            }
+        } catch (IOException e) {
+            log.warn("No se pudo leer {} desde EFS, se intenta S3", file, e);
+        }
+        try {
+            byte[] data = s3.getObjectAsBytes(GetObjectRequest.builder().bucket(bucket).key(key).build()).asByteArray();
             try {
-                Files.createDirectories(efsFile.getParent());
-                Files.write(efsFile, data);
-            } catch (IOException ignored) { /* no bloquea la descarga */ }
-
+                Files.createDirectories(file.getParent());
+                Files.write(file, data);
+            } catch (IOException ignored) {
+                // la rehidratación de EFS no debe bloquear la descarga
+            }
             return data;
         } catch (NoSuchKeyException e) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Documento no encontrado");
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No encontrado: " + key);
         }
     }
 
-    private void checkId(String id) {
-        if (!id.matches("[A-Za-z0-9_-]{1,50}")) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Cliente inválido");
+    public void delete(String key) throws IOException {
+        checkKey(key);
+        Files.deleteIfExists(efsPath(key));
+        s3.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build());
+        log.info("[EFS+S3] Eliminado {}", key);
+    }
+
+    public List<Map<String, Object>> list(String prefix) {
+        if (!prefix.matches(PREFIX_REGEX)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Prefijo inválido");
+        }
+        ListObjectsV2Request request = ListObjectsV2Request.builder().bucket(bucket).prefix(prefix).build();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (ListObjectsV2Response page : s3.listObjectsV2Paginator(request)) {
+            for (S3Object o : page.contents()) {
+                out.add(Map.of("key", o.key(), "sizeBytes", o.size(), "lastModified", o.lastModified().toString()));
+            }
+        }
+        return out;
+    }
+
+    private void putS3(String key, byte[] data) {
+        String type = key.endsWith(".pdf") ? "application/pdf" : "application/json";
+        s3.putObject(PutObjectRequest.builder().bucket(bucket).key(key).contentType(type).build(),
+                RequestBody.fromBytes(data));
+        log.info("[S3] Subido s3://{}/{}", bucket, key);
+    }
+
+    private Map<String, Object> result(String key, boolean inS3) {
+        Map<String, Object> r = new LinkedHashMap<>();
+        r.put("key", key);
+        r.put("efsPath", efsPath(key).toString());
+        r.put("s3", inS3 ? "s3://" + bucket + "/" + key : null);
+        r.put("storage", inS3 ? "EFS+S3" : "EFS");
+        return r;
+    }
+
+    private Path efsPath(String key) {
+        Path p = efsRoot.resolve(key).normalize();
+        if (!p.startsWith(efsRoot)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Key inválida");
+        }
+        return p;
+    }
+
+    private static void checkKey(String key) {
+        if (key == null || !key.matches(KEY_REGEX)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Key inválida");
         }
     }
 
-    public List<Map<String, String>> getHistory(String clientId) {
-        checkId(clientId);
-        String prefix = "clientes/" + clientId + "/";
-
-        // Buscamos todos los objetos en S3 que empiecen con ese prefijo
-        ListObjectsV2Request request = ListObjectsV2Request.builder()
-                .bucket(bucket)
-                .prefix(prefix)
-                .build();
-
-        ListObjectsV2Response response = s3.listObjectsV2(request);
-
-        // Mapeamos la respuesta a un JSON amigable para Postman
-        return response.contents().stream().map(s3Object -> {
-            String key = s3Object.key();
-            // Extraemos solo el nombre del archivo de la ruta completa
-            String filename = key.substring(key.lastIndexOf("/") + 1);
-
-            return Map.of(
-                    "filename", filename,
-                    "s3Key", key,
-                    "sizeBytes", String.valueOf(s3Object.size()),
-                    "lastModified", s3Object.lastModified().toString()
-            );
-        }).collect(Collectors.toList());
+    private static boolean isPdf(byte[] data) {
+        return data.length > 5 && Arrays.equals(Arrays.copyOf(data, 5), new byte[]{'%', 'P', 'D', 'F', '-'});
     }
 }

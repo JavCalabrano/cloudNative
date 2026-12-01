@@ -1,14 +1,14 @@
 package cl.duoc.cloudnative.storage;
 
 import java.io.IOException;
-import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
-import org.springframework.format.annotation.DateTimeFormat;
-import org.springframework.http.*;
-import org.springframework.web.bind.annotation.*;
-import org.springframework.web.multipart.MultipartFile;
 
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+/** API interna (solo la consume ticket-service). También exige JWT válido. */
 @RestController
 @RequestMapping("/internal/storage")
 public class StorageController {
@@ -19,31 +19,34 @@ public class StorageController {
         this.service = service;
     }
 
-    @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Map<String, String> store(
-            @RequestPart("file") MultipartFile file,
-            @RequestParam String clientId,
-            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) throws IOException {
-        return service.store(file, clientId, date);
+    /** target=local guarda solo en EFS; target=s3 guarda en EFS y S3. */
+    @PutMapping("/objects")
+    public Map<String, Object> put(@RequestParam String key,
+                                   @RequestParam(defaultValue = "local") String target,
+                                   @RequestBody byte[] data) throws IOException {
+        return service.put(key, data, "s3".equalsIgnoreCase(target));
     }
 
-    @GetMapping("/{clientId}/{date}/{filename:.+}")
-    public ResponseEntity<byte[]> download(
-            @PathVariable String clientId,
-            @PathVariable @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
-            @PathVariable String filename) throws IOException {
-
-        byte[] data = service.load(clientId, date, filename);
-
-        return ResponseEntity.ok()
-                .contentType(MediaType.APPLICATION_PDF)
-                .contentLength(data.length) // <-- ¡ESTO ES LA CLAVE! Le dice a Postman cuánto va a pesar
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"")
-                .body(data);
+    @PostMapping("/objects/upload")
+    public Map<String, Object> upload(@RequestParam String key) throws IOException {
+        return service.upload(key);
     }
 
-    @GetMapping("/history/{clientId}")
-    public List<Map<String, String>> history(@PathVariable String clientId) {
-        return service.getHistory(clientId);
+    @GetMapping("/objects")
+    public ResponseEntity<byte[]> get(@RequestParam String key) {
+        byte[] data = service.get(key);
+        MediaType type = key.endsWith(".pdf") ? MediaType.APPLICATION_PDF : MediaType.APPLICATION_JSON;
+        return ResponseEntity.ok().contentType(type).contentLength(data.length).body(data);
+    }
+
+    @DeleteMapping("/objects")
+    public ResponseEntity<Void> delete(@RequestParam String key) throws IOException {
+        service.delete(key);
+        return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/keys")
+    public List<Map<String, Object>> keys(@RequestParam String prefix) {
+        return service.list(prefix);
     }
 }
