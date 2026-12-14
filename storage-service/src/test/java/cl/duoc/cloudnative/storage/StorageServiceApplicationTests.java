@@ -11,7 +11,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -21,7 +21,8 @@ import software.amazon.awssdk.services.s3.S3Client;
 
 @SpringBootTest(properties = {
         "azure.issuer=https://test.b2clogin.com/tenant/v2.0/",
-        "azure.jwk-set-uri=https://test.b2clogin.com/tenant/discovery/v2.0/keys"
+        "azure.jwk-set-uri=https://test.b2clogin.com/tenant/discovery/v2.0/keys",
+        "storage.s3.bucket=test-bucket"
 })
 @AutoConfigureMockMvc
 class StorageServiceApplicationTests {
@@ -33,7 +34,7 @@ class StorageServiceApplicationTests {
         r.add("storage.efs.path", () -> efs.toString());
     }
 
-    @MockBean S3Client s3;
+    @MockitoBean S3Client s3;
     @Autowired MockMvc mvc;
 
     @Test
