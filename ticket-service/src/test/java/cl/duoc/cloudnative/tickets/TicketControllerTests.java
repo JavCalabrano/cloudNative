@@ -22,6 +22,8 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -29,10 +31,19 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 @SpringBootTest(properties = {
         "azure.issuer=https://test.b2clogin.com/tenant/v2.0/",
         "azure.jwk-set-uri=https://test.b2clogin.com/tenant/discovery/v2.0/keys",
-        "storage.service.url=http://localhost:1"
+        "storage.service.url=http://localhost:1",
+        // <--- AGREGADO: H2 en memoria y desactivar healthcheck de RabbitMQ en tests --->
+        "spring.datasource.url=jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1",
+        "spring.datasource.driver-class-name=org.h2.Driver",
+        "spring.datasource.username=sa",
+        "spring.datasource.password=",
+        "spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.H2Dialect",
+        "management.health.rabbit.enabled=false"
 })
 @AutoConfigureMockMvc
 class TicketControllerTests {
+
+    @MockitoBean RabbitTemplate rabbitTemplate;
 
     /** storage-service falso en memoria. */
     static class FakeStorage extends StorageClient {
