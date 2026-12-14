@@ -91,16 +91,21 @@ class TicketControllerTests {
         return jwt().jwt(j -> j.claim("oid", id)).authorities(new SimpleGrantedAuthority("ROLE_CLIENTE"));
     }
 
-    static String body(String eventId, String status, int price) {
+    static String body(String eventId, String status, int price, String userId) {
+        String userField = userId != null ? ",\"userId\":\"" + userId + "\"" : "";
         return """
             {"eventId":"%s","eventName":"Concierto Rock","eventDate":"2026-12-20","buyerName":"Ana Pérez",
-             "buyerEmail":"ana@test.cl","seat":"A-12","price":%d,"status":"%s"}
-            """.formatted(eventId, price, status);
+             "buyerEmail":"ana@test.cl","seat":"A-12","price":%d,"status":"%s"%s}
+            """.formatted(eventId, price, status, userField);
     }
 
     String create(RequestPostProcessor who, String eventId, String status, int price) throws Exception {
+        return create(who, eventId, status, price, null);
+    }
+
+    String create(RequestPostProcessor who, String eventId, String status, int price, String userId) throws Exception {
         String res = mvc.perform(post("/api/tickets").with(who).contentType(MediaType.APPLICATION_JSON)
-                        .content(body(eventId, status, price)))
+                        .content(body(eventId, status, price, userId)))
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
         return json.readTree(res).get("id").asText();
@@ -172,15 +177,15 @@ class TicketControllerTests {
 
     @Test
     void clienteSoloVeSusTickets() throws Exception {
-        String propio = create(cliente("user-a"), "EVT-2", "VENDIDO", 5000);
-        String ajeno = create(cliente("user-b"), "EVT-2", "VENDIDO", 5000);
+        // <--- MODIFICADO: El ADMIN crea los tickets para user-a y user-b --->
+        String propio = create(admin(), "EVT-2", "VENDIDO", 5000, "user-a");
+        String ajeno = create(admin(), "EVT-2", "VENDIDO", 5000, "user-b");
 
-        String res = mvc.perform(get("/api/tickets").param("userId", "user-b").with(cliente("user-a")))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-        JsonNode list = json.readTree(res);
-        org.assertj.core.api.Assertions.assertThat(list).hasSize(1);
-        org.assertj.core.api.Assertions.assertThat(list.get(0).get("id").asText()).isEqualTo(propio);
+        // CLIENTE no puede listar todos los tickets (endpoint exclusivo de ADMIN en S8)
+        mvc.perform(get("/api/tickets").param("userId", "user-b").with(cliente("user-a")))
+                .andExpect(status().isForbidden());
 
+        // CLIENTE solo puede descargar sus propios tickets y recibe 403 en los ajenos
         mvc.perform(get("/api/tickets/" + ajeno + "/download").with(cliente("user-a")))
                 .andExpect(status().isForbidden());
         mvc.perform(get("/api/tickets/" + propio + "/download").with(cliente("user-a")))
@@ -189,7 +194,12 @@ class TicketControllerTests {
 
     @Test
     void clienteNoPuedeModificarEliminarNiVerEstadisticas() throws Exception {
-        String id = create(cliente("user-a"), "EVT-3", "RESERVADO", 1000);
+        // <--- MODIFICADO: El ADMIN crea el ticket para user-a --->
+        String id = create(admin(), "EVT-3", "RESERVADO", 1000, "user-a");
+
+        // CLIENTE no puede crear, modificar, eliminar ni ver estadísticas
+        mvc.perform(post("/api/tickets").with(cliente("user-a")).contentType(MediaType.APPLICATION_JSON)
+                .content(body("EVT-3", "RESERVADO", 1000, null))).andExpect(status().isForbidden());
         mvc.perform(put("/api/tickets/" + id).with(cliente("user-a")).contentType(MediaType.APPLICATION_JSON)
                 .content("{\"seat\":\"Z-1\"}")).andExpect(status().isForbidden());
         mvc.perform(delete("/api/tickets/" + id).with(cliente("user-a"))).andExpect(status().isForbidden());
