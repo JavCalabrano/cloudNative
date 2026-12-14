@@ -11,6 +11,9 @@ import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import cl.duoc.cloudnative.tickets.config.RabbitMQConfig;
+import cl.duoc.cloudnative.tickets.repository.TicketOracleRepository;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
@@ -31,11 +34,16 @@ public class TicketService {
     private final StorageClient storage;
     private final PdfGenerator pdf;
     private final ObjectMapper json;
+    private final RabbitTemplate rabbitTemplate;
+    private final TicketOracleRepository oracleRepository;
 
-    public TicketService(StorageClient storage, PdfGenerator pdf, ObjectMapper json) {
+    public TicketService(StorageClient storage, PdfGenerator pdf, ObjectMapper json,
+                         RabbitTemplate rabbitTemplate, TicketOracleRepository oracleRepository) {
         this.storage = storage;
         this.pdf = pdf;
         this.json = json;
+        this.rabbitTemplate = rabbitTemplate;
+        this.oracleRepository = oracleRepository;
     }
 
     // ---------- Generar ----------
@@ -51,10 +59,51 @@ public class TicketService {
         Ticket t = new Ticket(id, r.eventId(), r.eventName(), r.eventDate(), userId, r.buyerName(),
                 r.buyerEmail(), r.seat(), r.price(), r.status() != null ? r.status() : TicketStatus.RESERVADO,
                 "tickets/pdf/" + r.eventId() + "/" + userId + "/" + id + ".pdf", false, now, now);
-        // El PDF queda en EFS hasta que se suba a S3 con POST /api/tickets/{id}/upload
-        storage.put(t.pdfKey(), pdf.generate(t), MediaType.APPLICATION_PDF, "local");
-        saveMeta(t);
+        try {
+            // Simulamos validación de negocio para poder probar Cola 2 fácilmente (ej: precio <= 0)
+            if (r.price() == null || r.price().compareTo(BigDecimal.ZERO) <= 0) {
+                throw new IllegalArgumentException("El precio del ticket debe ser mayor a 0");
+            }
+            storage.put(t.pdfKey(), pdf.generate(t), MediaType.APPLICATION_PDF, "local");
+            saveMeta(t);
+            rabbitTemplate.convertAndSend(RabbitMQConfig.QUEUE_TICKETS, t);
+        } catch (Exception ex) {
+            Map<String, Object> errorPayload = new LinkedHashMap<>();
+            errorPayload.put("timestamp", Instant.now().toString());
+            errorPayload.put("error", ex.getMessage());
+            errorPayload.put("ticket", t);
+            rabbitTemplate.convertAndSend(RabbitMQConfig.QUEUE_ERRORS, errorPayload);
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "Error procesando ticket; enviado a cola de errores: " + ex.getMessage(), ex);
+        }
         return t;
+    }
+
+    public Map<String, Object> consumeQueueAndSaveToOracle() {
+        List<TicketOracleEntity> savedTickets = new ArrayList<>();
+        Object message;
+
+        while ((message = rabbitTemplate.receiveAndConvert(RabbitMQConfig.QUEUE_TICKETS)) != null) {
+            Ticket ticket = json.convertValue(message, Ticket.class);
+            try {
+                TicketOracleEntity entity = TicketOracleEntity.fromTicket(ticket);
+                savedTickets.add(oracleRepository.save(entity));
+            } catch (Exception ex) {
+                // Si falla al guardar en Oracle, también lo mandamos a la Cola 2 (errores)
+                Map<String, Object> errorPayload = Map.of(
+                        "timestamp", Instant.now().toString(),
+                        "error", "Fallo al persistir en Oracle: " + ex.getMessage(),
+                        "ticket", ticket
+                );
+                rabbitTemplate.convertAndSend(RabbitMQConfig.QUEUE_ERRORS, errorPayload);
+            }
+        }
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("mensaje", "Consumo de Cola 1 finalizado");
+        response.put("cantidadGuardadaEnOracle", savedTickets.size());
+        response.put("tickets", savedTickets);
+        return response;
     }
 
     // ---------- Subir a S3 ----------
@@ -64,9 +113,11 @@ public class TicketService {
         Map<String, Object> result = new LinkedHashMap<>(storage.uploadToS3(t.pdfKey()));
         Ticket updated = t.withUploaded(true);
         saveMeta(updated);
+        rabbitTemplate.convertAndSend(RabbitMQConfig.QUEUE_TICKETS, updated);
         result.put("ticket", updated);
         return result;
     }
+
 
     // ---------- Consultar / descargar ----------
 
@@ -114,10 +165,20 @@ public class TicketService {
 
     public Ticket update(String id, UpdateTicketRequest r) {
         Ticket updated = find(id).apply(r);
+        try {
         // Regeneramos el PDF con los datos nuevos (y lo re-subimos a S3 si ya estaba allá)
-        storage.put(updated.pdfKey(), pdf.generate(updated), MediaType.APPLICATION_PDF,
+            storage.put(updated.pdfKey(), pdf.generate(updated), MediaType.APPLICATION_PDF,
                 updated.uploadedToS3() ? "s3" : "local");
-        saveMeta(updated);
+            saveMeta(updated);
+            rabbitTemplate.convertAndSend(RabbitMQConfig.QUEUE_TICKETS, updated);
+        } catch (Exception ex) {
+            rabbitTemplate.convertAndSend(RabbitMQConfig.QUEUE_ERRORS, Map.of(
+                    "timestamp", Instant.now().toString(),
+                    "error", ex.getMessage(),
+                    "ticket", updated
+            ));
+            throw ex;
+        }
         return updated;
     }
 
