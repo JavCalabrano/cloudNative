@@ -80,6 +80,9 @@ jobs:
             AZURE_JWK_SET_URI=${{ secrets.AZURE_JWK_SET_URI }}
             AZURE_AUDIENCE=${{ secrets.AZURE_AUDIENCE }}
             AZURE_ROLE_CLAIM=${{ vars.AZURE_ROLE_CLAIM || 'extension_Role' }}
+            ORACLE_URL=${{ secrets.ORACLE_URL }}
+            ORACLE_USER=${{ secrets.ORACLE_USER }}
+            ORACLE_PASS=${{ secrets.ORACLE_PASS }}
             EOF
             sed -i 's/^[[:space:]]*//' .env
             rm -f docker-compose.yml

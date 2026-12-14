@@ -32,36 +32,49 @@ public class TicketController {
 
     /** Generar ticket (PDF + metadatos). */
     @PostMapping
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Ticket> create(@Valid @RequestBody CreateTicketRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(service.create(request));
     }
 
+    // <--- Endpoint adicional consumidor de Cola 1 hacia Oracle Cloud ---
+    @PostMapping("/consume")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> consumeQueue() {
+        return ResponseEntity.ok(service.consumeQueueAndSaveToOracle());
+    }
+
     /** Subir el PDF del ticket a S3. */
     @PostMapping("/{id}/upload")
+    @PreAuthorize("hasRole('ADMIN')")
     public Map<String, Object> upload(@PathVariable String id) {
         return service.upload(id);
     }
 
     /** Listar tickets, filtrando por usuario y/o evento. */
     @GetMapping
+    @PreAuthorize("hasRole('ADMIN')")
     public List<Ticket> list(@RequestParam(required = false) String userId,
                              @RequestParam(required = false) String eventId) {
         return service.list(userId, eventId);
     }
 
     @GetMapping("/{id}")
+    @PreAuthorize("hasRole('ADMIN')")
     public Ticket get(@PathVariable String id) {
         return service.get(id);
     }
 
     /** Descargar el PDF de un ticket. */
     @GetMapping("/{id}/download")
+    @PreAuthorize("hasAnyRole('CLIENTE','ADMIN')")
     public ResponseEntity<byte[]> download(@PathVariable String id) {
         return file(service.downloadPdf(id), "ticket-" + id + ".pdf", MediaType.APPLICATION_PDF);
     }
 
     /** Descargar en ZIP todos los tickets de un usuario o de un evento. */
     @GetMapping("/download")
+    @PreAuthorize("hasAnyRole('CLIENTE','ADMIN')")
     public ResponseEntity<byte[]> downloadZip(@RequestParam(required = false) String userId,
                                               @RequestParam(required = false) String eventId) {
         String name = "tickets-" + (eventId != null ? eventId : userId) + ".zip";
