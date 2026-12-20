@@ -1,8 +1,9 @@
-package cl.duoc.cloudnative.tickets;
+package cl.duoc.cloudnative.tickets.controller;
 
 import java.util.List;
 import java.util.Map;
 
+import cl.duoc.cloudnative.tickets.service.TicketService;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;

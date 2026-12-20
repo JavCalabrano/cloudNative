@@ -1,4 +1,4 @@
-package cl.duoc.cloudnative.tickets;
+package cl.duoc.cloudnative.tickets.service;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -26,6 +26,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import cl.duoc.cloudnative.tickets.model.*;
 import cl.duoc.cloudnative.tickets.security.CurrentUser;
 
+/**
+ * Servicio orquestador (rol BFF) para la gestión de tickets.
+ * Coordina la validación de negocio, la generación y almacenamiento de PDFs/metadatos
+ * en {@link StorageClient}, la publicación/consumo de mensajes en RabbitMQ
+ * y la persistencia final en Oracle Autonomous Database.
+ */
 @Service
 public class TicketService {
 
@@ -48,6 +54,13 @@ public class TicketService {
 
     // ---------- Generar ----------
 
+    /**
+     * Productor principal de tickets.
+     * Valida el precio, genera el PDF en EFS, guarda la metadata en S3 y publica el ticket
+     * en la Cola 1 ({@code cola.tickets.procesar}). Si ocurre cualquier error de validación
+     * o infraestructura, deriva el detalle y el ticket a la Cola 2 ({@code cola.tickets.errores})
+     * y responde 422 Unprocessable Entity.
+     */
     public Ticket create(CreateTicketRequest r) {
         CurrentUser user = CurrentUser.get();
         String userId = user.admin() && r.userId() != null ? r.userId() : user.id();
@@ -79,6 +92,14 @@ public class TicketService {
         return t;
     }
 
+    /**
+     * Consumidor bajo demanda de la Cola 1 ({@code cola.tickets.procesar}).
+     * Extrae todos los mensajes pendientes hasta vaciar la cola, los transforma a entidad JPA
+     * y los persiste en Oracle Cloud (tabla TICKETS_PROCESADOS_S8). Si un registro falla al
+     * guardarse en la base de datos, se reenvía a la Cola 2 ({@code cola.tickets.errores}).
+     *
+     * @return resumen con la cantidad y el listado de tickets guardados en Oracle.
+     */
     public Map<String, Object> consumeQueueAndSaveToOracle() {
         List<TicketOracleEntity> savedTickets = new ArrayList<>();
         Object message;

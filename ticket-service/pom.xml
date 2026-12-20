@@ -79,6 +79,36 @@
                     <mainClass>cl.duoc.cloudnative.tickets.TicketApplication</mainClass>
                 </configuration>
             </plugin>
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>0.8.16</version>
+                <executions>
+                    <!-- Prepara el agente de JaCoCo antes de correr los tests -->
+                    <execution>
+                        <id>prepare-agent</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                    </execution>
+                    <!-- Genera el reporte HTML y XML en la fase test -->
+                    <execution>
+                        <id>report</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                        <configuration>
+                            <excludes>
+                                <!-- Excluye la clase main para no ensuciar el porcentaje -->
+                                <exclude>cl/duoc/cloudnative/tickets/TicketApplication.class</exclude>
+                                <!-- Opcional: descomenta si no quieres medir records/DTOs -->
+                                <!-- <exclude>cl/duoc/cloudnative/tickets/model/**</exclude> -->
+                            </excludes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
 </project>

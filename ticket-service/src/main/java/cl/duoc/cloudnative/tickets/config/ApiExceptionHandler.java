@@ -1,4 +1,4 @@
-package cl.duoc.cloudnative.tickets;
+package cl.duoc.cloudnative.tickets.config;
 
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;

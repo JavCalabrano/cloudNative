@@ -1,4 +1,4 @@
-package cl.duoc.cloudnative.tickets;
+package cl.duoc.cloudnative.tickets.service;
 
 import java.util.List;
 import java.util.Map;

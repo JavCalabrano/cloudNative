@@ -1,4 +1,4 @@
-package cl.duoc.cloudnative.tickets;
+package cl.duoc.cloudnative.tickets.service;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
